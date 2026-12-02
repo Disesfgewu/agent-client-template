@@ -6,7 +6,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from disesfgewuAgent.llmRouter import llmRouter
-from tests.live_api import live_api_available, SKIP_REASON
+from tests.live_api import live_api_available, live_models, SKIP_REASON
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 API_CONFIG_PATH = os.path.join(ROOT, "config", "api.local.json")
@@ -400,61 +400,51 @@ class TestLLMRouterAsyncLifecycle(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(live_api_available(), SKIP_REASON)
 class TestLLMRouterAsyncAPI(unittest.IsolatedAsyncioTestCase):
+    """Live calls against whatever models config/api.local.json provides."""
+
     async def asyncSetUp(self):
         self.router = llmRouter(API_CONFIG_PATH)
 
     async def asyncTearDown(self):
         await self.router.close()
 
-    async def test_callOpenAI(self):
-        api = self.router.getApi("deepseek-v4-flash")
-        self.assertIsNotNone(api, "deepseek-v4-flash not found in config")
-        self.assertEqual(api["protocol"], "openai")
+    def _model(self, protocol=None):
+        names = live_models(self.router, protocol)
+        if not names:
+            self.skipTest(f"no live {protocol or 'remote'} model configured")
+        return names[0]
 
-        result = await self.router._callOpenAI(api, "Reply with just the word 'ok'.")
+    async def _check_call(self, protocol, method):
+        name = self._model(protocol)
+        api = self.router.getApi(name)
+        self.assertEqual(api["protocol"], protocol)
+        result = await getattr(self.router, method)(api, "Reply with just the word 'ok'.")
         self.assertIsInstance(result, str)
         self.assertTrue(len(result) > 0)
-        print(f"\n[_callOpenAI - deepseek-v4-flash] {result[:100]}")
+        print(f"\n[{method} - {name}] {result[:100]}")
+
+    async def test_callOpenAI(self):
+        await self._check_call("openai", "_callOpenAI")
 
     async def test_callAnthropic(self):
-        api = self.router.getApi("qwen3.7-plus")
-        self.assertIsNotNone(api, "qwen3.7-plus not found in config")
-        self.assertEqual(api["protocol"], "anthropic")
+        await self._check_call("anthropic", "_callAnthropic")
 
-        result = await self.router._callAnthropic(api, "Reply with just the word 'ok'.")
-        self.assertIsInstance(result, str)
-        self.assertTrue(len(result) > 0)
-        print(f"\n[_callAnthropic - qwen3.7-plus] {result[:100]}")
+    async def test_callGoogle(self):
+        await self._check_call("google", "_callGoogle")
 
-    async def test_callLLM_dispatch_openai(self):
-        api = self.router.getApi("deepseek-v4-flash")
+    async def test_callLLM_dispatch(self):
+        api = self.router.getApi(self._model())
         result = await self.router._callLLM(api, "Reply with just the word 'ok'.")
         self.assertIsInstance(result, str)
         self.assertTrue(len(result) > 0)
 
-    async def test_callLLM_dispatch_anthropic(self):
-        api = self.router.getApi("qwen3.7-plus")
-        result = await self.router._callLLM(api, "Reply with just the word 'ok'.")
-        self.assertIsInstance(result, str)
-        self.assertTrue(len(result) > 0)
-
-    async def test_connect_openai_model(self):
+    async def test_connect_pinned_model(self):
+        name = self._model()
         result = await self.router.connect(
-            "What is 2+2? Reply with just the number.",
-            modelName="deepseek-v4-flash",
+            "What is 2+2? Reply with just the number.", modelName=name
         )
-        self.assertIsInstance(result, str)
-        self.assertTrue(len(result) > 0)
-        print(f"\n[connect - deepseek-v4-flash] {result[:100]}")
-
-    async def test_connect_anthropic_model(self):
-        result = await self.router.connect(
-            "What is 3+3? Reply with just the number.",
-            modelName="qwen3.7-plus",
-        )
-        self.assertIsInstance(result, str)
-        self.assertTrue(len(result) > 0)
-        print(f"\n[connect - qwen3.7-plus] {result[:100]}")
+        self.assertIn("4", result)
+        print(f"\n[connect - {name}] {result[:100]}")
 
     async def test_connect_default_priority(self):
         result = await self.router.connect("Reply with just the word 'ok'.")
@@ -483,34 +473,23 @@ class TestLLMRouterAsyncAPI(unittest.IsolatedAsyncioTestCase):
             await self.router.connect("Test", modelName="nonexistent-model")
         self.assertIn("nonexistent-model", str(context.exception))
 
-    async def test_connect_parallel_different_models(self):
+    async def test_connect_parallel(self):
+        names = live_models(self.router)
+        if not names:
+            self.skipTest("no live model configured")
+        prompts = ["Reply 'alpha'.", "Reply 'beta'.", "Reply 'gamma'."]
         results = await asyncio.gather(
-            self.router.connect("Reply 'one'.", modelName="deepseek-v4-flash"),
-            self.router.connect("Reply 'two'.", modelName="qwen3.7-plus"),
-            self.router.connect("Reply 'three'.", modelName="deepseek-v4-pro"),
+            *[
+                self.router.connect(p, modelName=names[i % len(names)])
+                for i, p in enumerate(prompts)
+            ]
         )
-
         self.assertEqual(len(results), 3)
         for i, result in enumerate(results):
             self.assertIsInstance(result, str)
             self.assertTrue(len(result) > 0)
             print(f"\n[parallel #{i+1}] {result[:100]}")
-
-    async def test_connect_parallel_same_model(self):
-        prompts = [
-            "Reply 'alpha'.",
-            "Reply 'beta'.",
-            "Reply 'gamma'.",
-        ]
-        results = await asyncio.gather(
-            *[self.router.connect(p, modelName="deepseek-v4-flash") for p in prompts]
-        )
-
-        self.assertEqual(len(results), 3)
-        for i, result in enumerate(results):
-            self.assertIsInstance(result, str)
-            self.assertTrue(len(result) > 0)
-            print(f"\n[parallel-same #{i+1}] {result[:100]}")
+        self.assertEqual(self.router.usage.requests, 3)
 
 
 if __name__ == "__main__":

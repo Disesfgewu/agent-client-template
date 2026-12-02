@@ -1,4 +1,5 @@
 import asyncio
+import io
 import os
 import struct
 import tarfile
@@ -11,6 +12,8 @@ from pptx import Presentation
 from openpyxl import load_workbook
 from docx import Document
 
+from disesfgewuAgent.model import Attachment, guess_media_type, media_kind
+
 
 class inputFileManager:
 
@@ -22,6 +25,120 @@ class inputFileManager:
     MAX_ARCHIVE_MEMBERS = 50
     MAX_ARCHIVE_MEMBER_BYTES = 10 * 1024 * 1024
     MAX_ARCHIVE_TOTAL_BYTES = 50 * 1024 * 1024
+
+    # Images a vision model receives natively (see toAttachment). The first
+    # four are accepted as-is by every provider; the rest are converted.
+    NATIVE_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+    IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+    AV_EXTENSIONS = {".mp3", ".wav", ".m4a", ".mp4", ".mov", ".webm"}
+    # Providers reject images above ~5 MB and downscale anything with a long
+    # edge over ~1.5-2k px anyway, so larger inputs only cost upload time.
+    MAX_IMAGE_BYTES = 3_500_000
+    MAX_IMAGE_EDGE = 2000
+
+    @staticmethod
+    def isImage(filepath: str) -> bool:
+        return Path(filepath).suffix.lower() in inputFileManager.IMAGE_EXTENSIONS
+
+    @staticmethod
+    def _prepareImage(filepath: str) -> Attachment:
+        path = Path(filepath)
+        media_type = guess_media_type(filepath)
+        size = path.stat().st_size
+        dims = inputFileManager._readImageDimensions(filepath)
+        fits = size <= inputFileManager.MAX_IMAGE_BYTES and (
+            dims is None or max(dims) <= inputFileManager.MAX_IMAGE_EDGE
+        )
+        if media_type in inputFileManager.NATIVE_IMAGE_TYPES and fits:
+            return Attachment.from_bytes(path.read_bytes(), media_type, path.name)
+        # Too big, or a format (BMP/TIFF) providers do not take: re-encode.
+        try:
+            from PIL import Image
+        except ImportError:
+            raise ValueError(
+                f"{path.name} must be resized or converted before it can be sent; "
+                "install Pillow (pip install Pillow)"
+            )
+        with Image.open(filepath) as img:
+            img.seek(0)  # first frame of an animated / multi-page image
+            has_alpha = img.mode in ("RGBA", "LA", "P") and (
+                img.mode != "P" or "transparency" in img.info
+            )
+            img = img.convert("RGBA" if has_alpha else "RGB")
+            img.thumbnail((inputFileManager.MAX_IMAGE_EDGE, inputFileManager.MAX_IMAGE_EDGE))
+            buf = io.BytesIO()
+            if has_alpha:
+                img.save(buf, "PNG", optimize=True)
+                out_type = "image/png"
+            else:
+                img.save(buf, "JPEG", quality=88, optimize=True)
+                out_type = "image/jpeg"
+            # Still too heavy (a huge PNG with alpha): shrink until it fits.
+            while buf.tell() > inputFileManager.MAX_IMAGE_BYTES and max(img.size) > 256:
+                img = img.resize((max(1, img.width * 3 // 4), max(1, img.height * 3 // 4)))
+                buf = io.BytesIO()
+                img.save(buf, "PNG" if has_alpha else "JPEG", **({} if has_alpha else {"quality": 80}))
+        return Attachment.from_bytes(buf.getvalue(), out_type, path.name)
+
+    @staticmethod
+    def toAttachment(filepath: str) -> Optional[Attachment]:
+        """The file as native model input, or None when it is a text-like file.
+
+        Images are passed through when small enough and otherwise downscaled /
+        converted to JPEG or PNG. PDFs, audio and video are attached as-is.
+        """
+        path = Path(filepath)
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {filepath}")
+        ext = path.suffix.lower()
+        if ext in inputFileManager.IMAGE_EXTENSIONS:
+            return inputFileManager._prepareImage(filepath)
+        if ext == ".pdf" or ext in inputFileManager.AV_EXTENSIONS:
+            return Attachment.from_path(filepath)
+        return None
+
+    @staticmethod
+    def collectAttachments(filepaths: list, supports: Callable[[str], bool], nativePdf: str = "auto") -> tuple:
+        """Pick the files to send natively. Returns (attachments, notes).
+
+        ``supports(kind)`` says whether any model accepts that kind. Images,
+        audio and video are attached whenever a model can take them. A PDF is
+        attached when ``nativePdf`` is "always", or - with "auto" - when it has
+        no extractable text (a scan), where the text route would give nothing.
+        ``notes`` maps a file path to a line describing what happened.
+        """
+        attachments, notes = [], {}
+        for filepath in filepaths:
+            ext = Path(filepath).suffix.lower()
+            if ext in inputFileManager.IMAGE_EXTENSIONS:
+                kind = "image"
+            elif ext == ".pdf":
+                kind = "pdf"
+            elif ext in inputFileManager.AV_EXTENSIONS:
+                kind = media_kind(guess_media_type(filepath))
+            else:
+                continue
+            if kind == "pdf":
+                if nativePdf == "never":
+                    continue
+                if nativePdf == "auto":
+                    try:
+                        if inputFileManager._extractPdf(filepath).strip():
+                            continue
+                    except Exception:
+                        pass
+            if not supports(kind):
+                notes[filepath] = f"native_input: not sent (no configured model accepts {kind} input)"
+                continue
+            try:
+                attachments.append(inputFileManager.toAttachment(filepath))
+                notes[filepath] = (
+                    f"native_input: this {kind} is attached to the message; "
+                    "inspect it directly"
+                )
+            except Exception as e:
+                notes[filepath] = f"native_input: not sent ({e})"
+        return attachments, notes
 
     @staticmethod
     def extract(filepath: str) -> str:
@@ -39,8 +156,16 @@ class inputFileManager:
             return inputFileManager._extractDocx(filepath)
         elif ext == ".pptx":
             return inputFileManager._extractPptx(filepath)
-        elif ext in {".jpg", ".jpeg", ".png"}:
+        elif ext in inputFileManager.IMAGE_EXTENSIONS:
             return inputFileManager._extractImageMetadata(filepath)
+        elif ext in inputFileManager.AV_EXTENSIONS:
+            return (
+                f"[{'Audio' if guess_media_type(filepath).startswith('audio') else 'Video'}]\n"
+                f"filename: {path.name}\nbytes: {path.stat().st_size}\n"
+                "text_extraction: not available (no transcription is performed)"
+            )
+        elif ext in {".html", ".htm", ".xhtml"}:
+            return inputFileManager._extractHtml(filepath)
         elif ext == ".zip":
             return inputFileManager._extractZip(filepath)
         elif ext in {".tar", ".tgz"} or suffixes[-2:] == [".tar", ".gz"]:
@@ -60,6 +185,108 @@ class inputFileManager:
             # the original bytes rather than crashing on non-UTF-8 input.
             with open(filepath, "r", encoding="latin-1") as f:
                 return f.read()
+
+    @staticmethod
+    def htmlToText(html: str) -> str:
+        """Readable text of an HTML page.
+
+        Scripts, styles and other non-content elements are dropped (they are
+        often most of a page's bytes and none of its meaning). Headings become
+        Markdown headings, table rows become ``a | b | c`` lines, links keep
+        their target.
+        """
+        from html.parser import HTMLParser
+
+        skip = {"script", "style", "noscript", "template", "svg", "head", "iframe", "object"}
+        block = {
+            "p", "div", "section", "article", "header", "footer", "nav", "aside", "main",
+            "ul", "ol", "table", "tr", "br", "hr", "pre", "blockquote", "form", "figure",
+            "h1", "h2", "h3", "h4", "h5", "h6", "li", "dt", "dd", "caption", "title",
+        }
+        void = {"br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "source", "wbr"}
+
+        class _Text(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.out = []
+                self.skipping = []
+                self.href = []
+                self.title = ""
+                self.inTitle = False
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "title" and not self.skipping[1:]:
+                    self.inTitle = True
+                    return
+                if self.skipping or tag in skip:
+                    if tag not in void:
+                        self.skipping.append(tag)
+                    return
+                if tag in block:
+                    self.out.append("\n")
+                if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                    self.out.append("#" * int(tag[1]) + " ")
+                elif tag == "li":
+                    self.out.append("- ")
+                elif tag in {"td", "th"}:
+                    self.out.append(" | ")
+                elif tag == "a":
+                    self.href.append(dict(attrs).get("href") or "")
+                elif tag == "img":
+                    alt = dict(attrs).get("alt")
+                    if alt:
+                        self.out.append(f"[image: {alt}]")
+
+            def handle_endtag(self, tag):
+                if tag == "title":
+                    self.inTitle = False
+                if self.skipping:
+                    if tag in self.skipping:
+                        while self.skipping and self.skipping.pop() != tag:
+                            pass
+                    return
+                if tag == "a" and self.href:
+                    href = self.href.pop()
+                    if href and not href.startswith(("#", "javascript:")):
+                        self.out.append(f" ({href})")
+                if tag in block:
+                    self.out.append("\n")
+
+            def handle_data(self, data):
+                if self.inTitle:
+                    self.title += data
+                elif not self.skipping:
+                    self.out.append(data)
+
+        parser = _Text()
+        try:
+            parser.feed(html)
+            parser.close()
+        except Exception:
+            return html
+        lines = []
+        for line in "".join(parser.out).split("\n"):
+            line = " ".join(line.split()).lstrip("| ").rstrip() if "|" in line else " ".join(line.split())
+            if line or (lines and lines[-1]):
+                lines.append(line)
+        # Keep list items and table rows together instead of one per paragraph.
+        def _row(l):
+            return l.startswith("- ") or " | " in l
+
+        lines = [
+            l for i, l in enumerate(lines)
+            if l or not (0 < i < len(lines) - 1 and _row(lines[i - 1]) and _row(lines[i + 1]))
+        ]
+        text = "\n".join(lines).strip()
+        title = " ".join(parser.title.split())
+        if title:
+            text = f"title: {title}\n\n{text}"
+        # A page that is all script (or not HTML at all) keeps its raw form.
+        return text if text.strip() else html
+
+    @staticmethod
+    def _extractHtml(filepath: str) -> str:
+        return inputFileManager.htmlToText(inputFileManager._extractTxt(filepath))
 
     @staticmethod
     def _extractPdf(filepath: str) -> str:
@@ -145,6 +372,20 @@ class inputFileManager:
 
     @staticmethod
     def _readImageDimensions(filepath: str) -> Optional[Tuple[int, int]]:
+        dims = inputFileManager._readHeaderDimensions(filepath)
+        if dims is None:
+            # GIF / WebP / BMP / TIFF, or an unusual JPEG: ask Pillow if present.
+            try:
+                from PIL import Image
+
+                with Image.open(filepath) as img:
+                    return img.size
+            except Exception:
+                return None
+        return dims
+
+    @staticmethod
+    def _readHeaderDimensions(filepath: str) -> Optional[Tuple[int, int]]:
         with open(filepath, "rb") as f:
             header = f.read(32)
             if header.startswith(b"\x89PNG\r\n\x1a\n") and len(header) >= 24:
@@ -262,12 +503,23 @@ class inputFileManager:
                 pass
 
     @staticmethod
-    async def decompose(filepaths: list, countTokens: Callable[[str], int]) -> tuple:
+    async def decompose(
+        filepaths: list, countTokens: Callable[[str], int], notes: Optional[dict] = None
+    ) -> tuple:
         parts = []
         for filepath in filepaths:
             text = await asyncio.to_thread(inputFileManager.extract, filepath)
             filename = os.path.basename(filepath)
             abspath = os.path.abspath(filepath)
+            note = (notes or {}).get(filepath)
+            if note:
+                # The model sees the file itself, so the "no OCR" caveat of
+                # the text route no longer applies.
+                text = text.replace(
+                    "text_extraction: not available (no OCR is performed by inputFileManager)",
+                    "",
+                ).rstrip()
+                text = (text + "\n" + note).strip()
             parts.append(f"[{filename}] (path: {abspath})\n{text}")
 
         result = "[FILES]\n" + "\n\n".join(parts)

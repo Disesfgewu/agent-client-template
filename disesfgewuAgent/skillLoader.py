@@ -1,3 +1,4 @@
+import logging
 import asyncio
 import json
 import os
@@ -9,6 +10,12 @@ from openai import OpenAI
 import faiss
 import numpy as np
 import yaml
+
+
+logger = logging.getLogger(__name__)
+
+# NVIDIA retired nvidia/nv-embed-v1 on 2026-08-25 (HTTP 410).
+DEFAULT_EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-1b"
 
 
 class skillLoader:
@@ -27,7 +34,7 @@ class skillLoader:
             "EMBEDDING_URL", "https://integrate.api.nvidia.com/v1"
         )
         self._embedding_api = os.getenv("EMBEDDING_API")
-        self._embedding_model = os.getenv("EMBEDDING_MODEL", "nvidia/nv-embed-v1")
+        self._embedding_model = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
         self._client: Optional[OpenAI] = None
 
     def _getClient(self) -> OpenAI:
@@ -81,6 +88,7 @@ class skillLoader:
         embeddings = []
         updated_config = {}
         has_new_embeddings = False
+        embed_failed = False
 
         for skill_name, skill_info in config.items():
             skill_path = os.path.join(self._skillPath, skill_info["relativePath"])
@@ -97,14 +105,42 @@ class skillLoader:
                 or skill_info.get("global", False)
             )
 
-            if "embedding" in skill_info and skill_info["embedding"]:
-                embedding = skill_info["embedding"]
+            # A cached vector is only comparable with query vectors from the
+            # SAME embedding model, so the cache records which model made it.
+            # A vector from another model is re-embedded: same-sized vectors
+            # from two models would otherwise match skills at random. Untagged
+            # caches (written before the tag existed) are trusted only when
+            # there is no embedding key to refresh them with.
+            cached = skill_info.get("embedding") or None
+            cached_model = skill_info.get("embeddingModel")
+            fresh = cached is not None and (
+                cached_model == self._embedding_model
+                or (cached_model is None and not self._embedding_api)
+            )
+            embedding_model = cached_model
+            if fresh or not description:
+                embedding = cached if fresh else None
             else:
-                embedding = self._embed(description) if description else [0.0] * 1024
-                has_new_embeddings = True
+                try:
+                    embedding = self._embed(description)
+                    embedding_model = self._embedding_model
+                    has_new_embeddings = True
+                except Exception as e:
+                    # Best effort: skill search degrades, the agent still runs.
+                    if not embed_failed:
+                        logger.warning(
+                            "Could not embed skill descriptions with '%s': %s",
+                            self._embedding_model,
+                            e,
+                        )
+                    embed_failed = True
+                    embedding = None
 
             updated_entry = dict(skill_info)
-            updated_entry["embedding"] = embedding
+            if embedding is not None:
+                updated_entry["embedding"] = embedding
+                if embedding_model:
+                    updated_entry["embeddingModel"] = embedding_model
             updated_config[skill_name] = updated_entry
 
             canonical_name = frontmatter.get("name", skill_name)
@@ -139,7 +175,19 @@ class skillLoader:
             with open(self._skillConfig, "w", encoding="utf-8") as f:
                 json.dump(updated_config, f, indent=2, ensure_ascii=False)
 
-        if embeddings:
+        # Skills without a usable vector (no description, embedding failed, or
+        # a stale vector of another size) get a zero vector of the index's
+        # dimension: they are never matched by search but stay loadable by
+        # name and as dependencies.
+        sizes = [len(e) for e in embeddings if e]
+        dimension = max(set(sizes), key=sizes.count) if sizes else 0
+        self._index = None
+        for i, vector in enumerate(embeddings):
+            if not vector or len(vector) != dimension:
+                embeddings[i] = [0.0] * dimension
+                self._skills[i]["skill_embedding"] = embeddings[i]
+
+        if embeddings and dimension:
             embeddings_array = np.array(embeddings, dtype=np.float32)
             dimension = embeddings_array.shape[1]
             self._index = faiss.IndexFlatIP(dimension)
@@ -208,6 +256,14 @@ class skillLoader:
         except Exception:
             return []
         query_array = np.array([query_embedding], dtype=np.float32)
+        if query_array.shape[1] != getattr(self._index, "d", query_array.shape[1]):
+            logger.warning(
+                "Skill index and query embedding sizes differ (%s vs %s); "
+                "reload the skills with load(force=True)",
+                getattr(self._index, "d", "?"),
+                query_array.shape[1],
+            )
+            return []
         faiss.normalize_L2(query_array)
 
         k = min(top_k, len(self._skills))

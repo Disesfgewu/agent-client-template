@@ -1,5 +1,17 @@
 [
     {
+        "provider": "anthropic",
+        "protocol": "anthropic",
+        "endpointUrl": "https://api.anthropic.com/v1/messages",
+        "modelName": "claude-sonnet-5-5",
+        "maxInputToken": 200000,
+        "maxOutputToken": 16000,
+        "tier": 3,
+        "apiKeyEnv": "ANTHROPIC_API_KEY",
+        "reasoning": "medium",
+        "rpm": 50
+    },
+    {
         "provider": "openai",
         "protocol": "openai",
         "endpointUrl": "https://api.openai.com/v1/chat/completions",
@@ -7,17 +19,7 @@
         "maxInputToken": 128000,
         "maxOutputToken": 16384,
         "tier": 1,
-        "apiKey": "sk-your-openai-key"
-    },
-    {
-        "provider": "anthropic",
-        "protocol": "anthropic",
-        "endpointUrl": "https://api.anthropic.com/v1/messages",
-        "modelName": "claude-sonnet-4-6",
-        "maxInputToken": 200000,
-        "maxOutputToken": 8192,
-        "tier": 3,
-        "apiKey": "sk-ant-your-key"
+        "apiKeyEnv": "OPENAI_API_KEY"
     },
     {
         "provider": "google",
@@ -27,7 +29,13 @@
         "maxInputToken": 1048576,
         "maxOutputToken": 65536,
         "tier": 3,
-        "apiKey": "your-google-api-key"
+        "apiKeyEnv": "GOOGLE_API_KEY",
+        "modalities": [
+            "image",
+            "pdf",
+            "audio",
+            "video"
+        ]
     },
     {
         "provider": "ollama",
@@ -37,6 +45,7 @@
         "maxInputToken": 128000,
         "maxOutputToken": 8192,
         "tier": 1,
-        "apiKey": ""
+        "apiKey": "",
+        "modalities": []
     }
 ]
