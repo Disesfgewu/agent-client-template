@@ -8,12 +8,18 @@ Give it a task (optionally with files), and it will:
 2. **Read attached files** (pdf / xlsx / docx / pptx / jpg / png / zip / tar / tar.gz, plus any plain-text or
    source file) into context.
 3. **Route across LLM providers** (OpenAI / Anthropic / Google / Ollama) with
-   difficulty-tiered, token-aware selection and automatic failover.
+   difficulty-tiered, token-aware selection, retries with backoff, per-model
+   rate limits and automatic failover.
 4. **Run an iterative `done` / `continue` loop** until the task is complete,
    compressing context memory when it grows too large and splitting prompts that
    exceed the largest model window.
 5. **Optionally execute Python it writes** (opt-in) to compute real results.
-6. **Persist each session** to `history/` as JSON.
+6. **Call your own tools** through the provider's native tool-calling channel,
+   with an approval gate in front of anything irreversible.
+7. **Take images as real input** (plus scanned PDFs, audio and video where the
+   model supports them), not just as file metadata.
+8. **Persist each session** to `history/` as JSON, and optionally write a
+   tamper-evident, secret-redacted **audit log** of every model and tool call.
 
 ---
 
@@ -28,6 +34,12 @@ Give it a task (optionally with files), and it will:
   - [3. Skills](#3-skills)
 - [Research-grounded skill design](#research-grounded-skill-design)
 - [Usage](#usage)
+  - [Custom tools](#custom-tools-native-tool-calling)
+  - [Multimodal input](#multimodal-input)
+  - [MCP: use and publish tools](#mcp-use-and-publish-tools)
+  - [Knowledge base (RAG, pgvector)](#knowledge-base-rag-pgvector)
+  - [Graphs with LangGraph](#graphs-with-langgraph)
+  - [Token usage and the audit log](#token-usage-and-the-audit-log)
 - [How it works](#how-it-works)
 - [Testing](#testing)
 - [Changelog](#changelog)
@@ -38,14 +50,19 @@ Give it a task (optionally with files), and it will:
 
 ## Architecture
 
-Four modules, orchestrated by `AgentClient`:
+The modules, orchestrated by `AgentClient`:
 
 | Module | Class | Responsibility |
 | --- | --- | --- |
 | `disesfgewuAgent/agent.py` | `AgentClient` | Orchestration: prompt building, token accounting, splitting, the iteration loop, context compression, history. |
 | `disesfgewuAgent/llmRouter.py` | `llmRouter` | Multi-provider routing across the `openai` / `anthropic` / `google` / `ollama` protocols, with token-aware selection and failover. |
 | `disesfgewuAgent/skillLoader.py` | `skillLoader` | Skill RAG: parse `skills/*.md`, embed descriptions, and run FAISS similarity search. |
-| `disesfgewuAgent/inputFileManager.py` | `inputFileManager` | Extract text/metadata from txt / md / pdf / xlsx / docx / pptx / jpg / png / zip / tar / tar.gz. |
+| `disesfgewuAgent/inputFileManager.py` | `inputFileManager` | Extract text/metadata from txt / md / pdf / xlsx / docx / pptx / jpg / png / zip / tar / tar.gz, and prepare images / PDFs / audio / video as native model input. |
+| `disesfgewuAgent/model.py` | `Request`, `Response`, `Message`, `Attachment`, errors | Provider-neutral request / response types and the error taxonomy. |
+| `disesfgewuAgent/providers.py` | — | One adapter per protocol: request → HTTP payload, HTTP body → response. |
+| `disesfgewuAgent/tools.py` | `tool`, `Tool`, `ToolBox` | Tool definition, strict input validation, contained execution, reversible / irreversible effects. |
+| `disesfgewuAgent/toolLoop.py` | — | The native tool-calling loop (`toolProtocol="native"`). |
+| `disesfgewuAgent/audit.py` | `AuditLog`, `verify` | Hash-chained, secret-redacted audit log. |
 
 ---
 
@@ -56,8 +73,14 @@ agent-client-template/
 ├── disesfgewuAgent/
 │   ├── agent.py              # AgentClient orchestrator
 │   ├── llmRouter.py          # multi-provider router
+│   ├── model.py / providers.py  # provider-neutral requests + 4 protocol adapters
+│   ├── tools.py / toolLoop.py   # @tool, approval, native tool-calling loop
+│   ├── mcp.py                # MCP client (use servers) + MCPServer (publish tools)
+│   ├── rag.py                # KnowledgeBase, local vector store, pgvector
+│   ├── graph.py              # LangGraph nodes for agents and models
+│   ├── audit.py              # hash-chained, redacted audit log
 │   ├── skillLoader.py        # skill embedding + FAISS search
-│   └── inputFileManager.py   # file -> text/metadata/archive extraction
+│   └── inputFileManager.py   # file -> text/image/metadata/archive extraction
 ├── config/
 │   ├── api.example.json      # template: copy to api.local.json
 │   ├── api.local.json        # YOUR models + keys (gitignored)
@@ -88,7 +111,7 @@ install it as a dependency):
 ```bash
 pip install git+https://github.com/Disesfgewu/agent-client-template.git
 # a specific release:
-pip install git+https://github.com/Disesfgewu/agent-client-template.git@v1.5.0
+pip install git+https://github.com/Disesfgewu/agent-client-template.git@v1.7.0
 ```
 
 Or, from a local checkout (exposes the `disesfgewuAgent` import):
@@ -99,7 +122,9 @@ pip install .
 pip install -e .
 ```
 
-Optional extras: `pip install ".[demo]"` (the `rich` CLI TUI) and
+Optional extras: `pip install ".[graph]"` (LangGraph, for
+`disesfgewuAgent.graph`), `pip install ".[pgvector]"` (psycopg, for
+`PgVectorStore`), `pip install ".[all]"` (both), `pip install ".[demo]"` (the `rich` CLI TUI) and
 `pip install ".[web]"` (the `ddgs` search library used by the `web-research`
 skill).
 
@@ -109,7 +134,7 @@ Or just install the runtime dependencies and run from a checkout:
 pip install -r requirements.txt
 ```
 
-Requires Python 3.9+. Configuration (models, keys, skills) is **never** bundled
+Requires Python 3.11+. Configuration (models, keys, skills) is **never** bundled
 into the package — you inject it at runtime (see below), so the same install
 works from a checkout or from site-packages. The **default skills** *are* bundled
 in the package under `disesfgewuAgent/default_skills/`. When you construct an
@@ -143,7 +168,24 @@ cp .env.example              .env
 | `maxInputToken` | Input window. Used for token-aware routing — prompts larger than this skip the model. |
 | `maxOutputToken` | Max output tokens (sent as `max_tokens` / `num_predict` / `maxOutputTokens`). |
 | `tier` | Optional capability tier (integer, higher = more capable; default `2`). Drives difficulty-based routing — see below. |
-| `apiKey` | Provider key. Leave `""` for local Ollama. |
+| `apiKey` | Provider key. Leave `""` for local Ollama. `${VAR}` is expanded from the environment. |
+| `apiKeyEnv` | **Preferred**: the name of an environment variable holding the key (e.g. `"ANTHROPIC_API_KEY"`), so the config file holds no secret. `.env` is loaded automatically. |
+| `reasoning` | Optional thinking depth: `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`, `"adaptive"`, `"off"`, or (older models) an integer token budget. Omit to use the model's default. |
+| `modalities` | Optional list of attachment kinds the model accepts: `"image"`, `"pdf"`, `"audio"`, `"video"`. Defaults by protocol (anthropic: image + pdf; google: all four; openai: image; ollama: none). |
+| `rpm` | Optional requests-per-minute limit for this model. |
+| `maxRetries` / `timeout` | Optional per-model overrides of the retry count (default 2) and the per-attempt timeout in seconds (default 180). |
+| `promptCache` | Anthropic only. `true` (default) caches the stable prefix of multi-turn / tool conversations; `"always"` also caches one-shot requests; `false` disables. |
+| `maxTokensField` | OpenAI protocol only. Set to `"max_completion_tokens"` for models that reject `max_tokens`. |
+
+**Reliability.** Each model call retries transient failures (HTTP 408 / 409 /
+429 / 5xx / 529, timeouts, dropped connections) with jittered exponential
+backoff and honours `Retry-After`. Anything else — a bad key, a refused
+connection, a refusal by the model — moves straight on to the next candidate
+model. A model with no key (unset `apiKeyEnv`, or a key still set to the template
+placeholder) is skipped without a request, and an endpoint that just failed for
+a non-transient reason is tried last for the next 60 seconds. When every
+candidate fails, `AllModelsFailedError` lists the reason for each. Redirects are
+never followed and keys are scrubbed from error messages.
 
 **Routing strategy.** `AgentClient`'s `routingStrategy` (default `"taskComplex"`)
 decides the order in which models are tried; `connect()` then skips any whose
@@ -187,8 +229,12 @@ OpenAI-compatible embeddings API (the default points at NVIDIA NIM):
 ```ini
 EMBEDDING_URL=https://integrate.api.nvidia.com/v1
 EMBEDDING_API=your-embedding-key
-EMBEDDING_MODEL=nvidia/nv-embed-v1
+EMBEDDING_MODEL=nvidia/nemotron-3.5-embed-1b
 ```
+
+> NVIDIA retired `nvidia/nv-embed-v1` on 2026-08-25; requests for it now return
+> HTTP 410. Cached skill vectors record the model that produced them and are
+> re-embedded automatically when `EMBEDDING_MODEL` changes.
 
 Any OpenAI-compatible embeddings endpoint works — just point `EMBEDDING_URL`,
 `EMBEDDING_API`, and `EMBEDDING_MODEL` at it.
@@ -419,6 +465,240 @@ result and prompt; the coding fields above are gated by *capabilities*, not by m
 > reused across independent tasks. Manage the connection with `async with` or by
 > calling `aclose()` when done.
 
+### Custom tools (native tool calling)
+
+Give the agent functions it may call. The schema comes from the type hints, the
+description from the docstring:
+
+```python
+from disesfgewuAgent import AgentClient, tool
+
+@tool(effect="reversible")              # read-only: no approval, may be retried
+def check_stock(item: str) -> dict:
+    "Look up how many units of an item are in stock."
+    return {"item": item, "units": inventory.get(item, 0)}
+
+@tool                                   # default: irreversible
+def place_order(item: str, quantity: int) -> dict:
+    "Place a purchase order for an item. This spends money."
+    return erp.order(item, quantity)
+
+def approve(action: dict) -> bool:      # called before every irreversible call
+    return action["type"] != "tool" or action["input"]["quantity"] <= 100
+
+async with AgentClient(apiConfig="config/api.local.json",
+                       tools=[check_stock, place_order],
+                       onApprove=approve) as agent:
+    result = await agent.ask("Reorder 20 units of anything that is out of stock.")
+    print(result["answer"])
+    print(result["tool_calls"])   # [{name, input, ok, output, duration_ms}]
+```
+
+- **Effects.** A tool is `irreversible` unless you say otherwise. Irreversible
+  calls go through `onApprove` (a denied call is reported back to the model, not
+  run) and are never retried. `reversible` tools skip the gate, and are retried
+  when they raise `RetryableToolError`.
+- **Inputs are checked** against the schema before your function runs; unknown
+  fields, missing fields and wrong types are returned to the model as an error.
+- **Failures are contained.** An exception, a timeout or an unknown tool name
+  becomes an error result the model can react to; raise `ToolError("...")` for a
+  message written for the model.
+- **Budgets.** `maxIterations` caps model turns and `maxToolCalls` (default 50)
+  caps tool calls; when either runs out the model is told to conclude.
+- `toolProtocol` selects the loop: `"native"` uses the provider's tool-calling
+  channel, `"json"` is the original JSON-envelope protocol, and `"auto"` (default)
+  picks native when `tools` are given. With `toolProtocol="native"` the built-in
+  capabilities (`enableCodeExecution`, `enableShell`, `enableFileEdit`,
+  `enableBrowser`) are exposed as the tools `run_python`, `run_shell`,
+  `edit_file` and `browser`.
+
+`ToolBox` can also be used on its own (`await ToolBox([f]).call("f", {...})`).
+
+### Multimodal input
+
+Images in `inputFiles` are sent to the model as real images:
+
+```python
+result = await agent.ask("What does this chart show?", ["chart.png", "photo.jpg"])
+```
+
+- `jpg` / `png` / `gif` / `webp` go through as-is. Anything over ~3.5 MB or
+  2000 px on its long edge is downscaled first, and `bmp` / `tiff` are converted,
+  so large phone photos and screenshots just work.
+- A PDF with no extractable text (a scan) is attached as a document; PDFs with a
+  text layer keep using the cheaper text route. Force either with
+  `nativePdf="always"` / `"never"`.
+- Audio and video are attached for models that declare those `modalities`
+  (Gemini by default).
+- The router only considers models that accept every attachment in the request.
+  If none does, the file falls back to its metadata summary and the `[FILES]`
+  section says so.
+- Pass `multimodal=False` to keep the text-only behaviour.
+
+At the router level, attach media to a message directly:
+
+```python
+from disesfgewuAgent import llmRouter, Request, Message, Attachment
+
+router = llmRouter("config/api.local.json")
+response = await router.chat(Request([
+    Message.user("Describe this.", [Attachment.from_path("photo.jpg")]),
+]))
+print(response.text, response.usage.to_dict())
+```
+
+### MCP: use and publish tools
+
+**Use a server.** Name the servers and the agent gets their tools. A server is
+either a local command (stdio) or a URL (Streamable HTTP):
+
+```python
+agent = AgentClient(
+    apiConfig="config/api.local.json",
+    mcpServers={
+        "files": {"command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."],
+                  "reversible": ["read_file", "list_directory"]},
+        "crm":   {"url": "https://mcp.example.com/mcp",
+                  "headers": {"Authorization": "Bearer ..."}},
+    },
+    onApprove=lambda action: input(f"run {action}? [y/N] ") == "y",
+)
+result = await agent.ask("Summarise notes.md")
+await agent.aclose()          # stops the server processes
+```
+
+Servers are started on the first `ask()`. Their tools are named
+`<server>_<tool>`. A server's tools go through `onApprove` and are never
+retried unless you list them in `reversible` — a server saying its own tool is
+read-only is not treated as proof. A server that cannot be reached is skipped
+(an `mcp_error` event is emitted) and the task continues without it. A local
+server gets a minimal environment, not your shell's: pass what it needs in
+`env={...}`.
+
+Without an agent: `async with MCPClient("files", command=[...]) as mcp:` then
+`await mcp.tools()` / `await mcp.callTool(name, {...})`.
+
+**Publish a server.** Any function becomes an MCP tool:
+
+```python
+from disesfgewuAgent import MCPServer
+
+server = MCPServer("inventory")
+
+@server.tool
+def check_stock(item: str) -> int:
+    "Units of an item in stock."
+    return 12
+
+server.add(agent, name="ask_expert", description="Ask the support agent.")  # a whole agent as one tool
+
+server.run()                                   # stdio (Claude Desktop, IDEs, MCPClient)
+# server.run(transport="http", port=8765, token="...")   # http://127.0.0.1:8765/mcp
+```
+
+The HTTP transport binds to localhost, refuses requests from other web origins,
+and checks `Authorization: Bearer <token>` when a token is set. Set one before
+binding to any other address. It answers each request directly (no server-sent
+stream, no sessions), which is all tool calls need.
+
+Both directions were checked against the official MCP Python SDK (1.x and
+2.x), over stdio and HTTP.
+
+### Knowledge base (RAG, pgvector)
+
+```python
+from disesfgewuAgent import AgentClient, KnowledgeBase, LocalVectorStore, PgVectorStore
+
+kb = KnowledgeBase()                                       # in memory
+kb = KnowledgeBase(LocalVectorStore("kb"))                 # saved to ./kb
+kb = KnowledgeBase(PgVectorStore("postgresql://user:pw@host/db"))   # pgvector
+
+await kb.addFiles(["handbook.pdf", "faq.md", "wiki.html"])  # anything the agent can read
+await kb.addText("Refunds take 30 days.", source="policy")
+hits = await kb.search("refund policy", k=5)                # Hit(text, score, source, metadata)
+
+agent = AgentClient(apiConfig="config/api.local.json", knowledge=kb)
+result = await agent.ask("What is our refund window? Cite the source.")
+```
+
+`knowledge=` gives the model a read-only `search_knowledge` tool; it decides
+when to search and cites passages as `[n]`. Embeddings use the same
+`EMBEDDING_URL` / `EMBEDDING_API` / `EMBEDDING_MODEL` settings as skill search
+(or pass `Embedder(...)`, or any `embed(texts, kind)` function). Adding a
+document again under the same `source` replaces it.
+
+`PgVectorStore` creates its table (and the `vector` extension and an HNSW
+index) on first use. To **read a table you already have**, name its columns;
+nothing is created or altered:
+
+```python
+store = PgVectorStore(dsn, table="articles", create=False,
+                      idColumn="id", textColumn="body", vectorColumn="embedding",
+                      sourceColumn="url", metadataColumn=None, distance="cosine")
+```
+
+The query must be embedded with the same model that built the table. Search is
+by vector similarity only (no keyword/BM25 blend). pgvector's HNSW index holds
+at most 2000 dimensions, so the default 2048-dimension model is searched
+exactly (correct, slower on very large tables).
+
+### Graphs with LangGraph
+
+LangGraph is the graph engine — state, branches, loops, checkpoints,
+human-in-the-loop interrupts. This package only supplies the nodes:
+
+```python
+from typing import TypedDict
+from disesfgewuAgent.graph import agentNode, llmNode, pipeline
+
+class State(TypedDict, total=False):
+    input: str
+    draft: str
+    output: str
+
+app = pipeline(
+    State,
+    ("research", agentNode(agent, "Answer using the tools: {input}", output="draft")),
+    ("polish",   llmNode(router, "Rewrite in one sentence:\n{draft}", output="output")),
+)
+result = await app.ainvoke({"input": "What do 3 widgets cost?"})
+```
+
+`agentNode` runs a full `agent.ask` (tools, files via `files="key"`);
+`llmNode` makes one model call. Both are plain async functions, so for
+anything that is not a straight line, build the `StateGraph` yourself and use
+them with `add_node`, conditional edges, a checkpointer and `interrupt()` as
+usual. An agent that does not finish raises, so the graph stops rather than
+passing an empty answer on.
+
+### Token usage and the audit log
+
+Every result carries the tokens that task spent, and the client keeps running
+totals per model:
+
+```python
+result["usage"]   # {input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, ...}
+agent.usage       # {"total": {...}, "by_model": {"claude-sonnet-5-5": {...}}}
+```
+
+Pass `auditLog="logs/audit.jsonl"` to record every model call and tool call:
+
+```python
+from disesfgewuAgent import AgentClient, verify_audit
+
+async with AgentClient(apiConfig=models, auditLog="logs/audit.jsonl") as agent:
+    await agent.ask("...")
+
+print(verify_audit("logs/audit.jsonl"))   # AuditReport(ok, records=..., problems=[])
+```
+
+Each line holds the hash of the previous one, so an edited, removed or reordered
+record is reported by `verify_audit`. Before anything is written, values under
+credential-like keys, well-known key formats and secrets inside URLs are
+replaced by `[REDACTED]`, inline media is replaced by its size and hash, and long
+strings are cut to an excerpt. (Removing records from the *end* of the file is
+not detectable from the file alone; ship the log elsewhere if you need that.)
+
 ### Execution & tools (opt-in)
 
 The **package provides the environment**; **skills teach which commands to use**.
@@ -494,6 +774,9 @@ python -m unittest \
   tests.test_llmRouter.TestLLMRouterLogic \
   tests.test_llmRouter.TestLLMRouterTokenGuard \
   tests.test_skillLoader.TestSkillLoaderLogic \
+  tests.test_modelLayer \
+  tests.test_toolsAudit \
+  tests.test_extensions \
   tests.test_inputFileManager -v
 
 # Live end-to-end integration tests (needs a working api.local.json + EMBEDDING_API)
@@ -512,6 +795,65 @@ quota, so they require the endpoints to be reachable and within rate limits.
 
 Versioning follows [SemVer](https://semver.org/). Install a specific release with
 `pip install git+https://github.com/Disesfgewu/agent-client-template.git@vX.Y.Z`.
+
+### v1.7.0
+
+MCP, retrieval, LangGraph nodes, HTML reading. **Requires Python 3.11+** (was 3.9).
+
+- **MCP client** (`mcpServers=` on the agent, or `MCPClient`): stdio and
+  Streamable HTTP. Server tools need approval unless listed as `reversible`.
+- **MCP server** (`MCPServer`): `@server.tool` on any function, or
+  `server.add(agent)`; `run()` over stdio or HTTP.
+- **Knowledge base** (`KnowledgeBase`, `knowledge=` on the agent):
+  `LocalVectorStore` and `PgVectorStore` (creates a table or reads an existing
+  one).
+- **LangGraph nodes** (`disesfgewuAgent.graph`): `agentNode`, `llmNode`,
+  `pipeline`.
+- **HTML files** are read as text (scripts and styles dropped, headings, lists,
+  tables and link targets kept) instead of raw markup.
+- **Fix:** one router or agent can now be used across several `asyncio.run()`
+  calls (previously the second call could fail with "Event loop is closed").
+
+### v1.6.0
+
+Model layer, tools, multimodal input and audit — ported from the Go `agenttools`
+/ `agentkit` work and adapted to this package.
+
+- **Structured model API.** `llmRouter.chat(Request)` takes a system prompt,
+  multi-turn messages, tools, attachments and a JSON schema, and returns a
+  `Response` with text, tool calls, stop reason and token usage. `connect()`
+  keeps working and is built on it.
+- **Retries, rate limits, smarter failover.** Transient errors are retried with
+  jittered backoff and `Retry-After`; per-model `rpm` limits; dead endpoints are
+  tried last for a minute; models without a key are skipped. Typed errors
+  (`ProviderError`, `AllModelsFailedError`, `InvalidRequestError`).
+- **Keys from the environment** (`apiKeyEnv` or `${VAR}`), so the model config
+  no longer needs to contain a secret.
+- **Native tool calling** with `@tool`, `ToolBox`, reversible / irreversible
+  effects, approval before irreversible calls, input validation and budgets.
+- **Multimodal input.** Images are sent as images (auto-downscaled / converted),
+  scanned PDFs as documents, audio / video where supported; routing respects
+  each model's `modalities`.
+- **Token accounting** per task and per model, including prompt-cache reads and
+  writes. Anthropic prompt caching is on for multi-turn and tool conversations.
+- **Reasoning control** per model entry or per client (`reasoning=`).
+- **Audit log**: hash-chained JSON lines with secret redaction and `verify`.
+- **Fixed: Claude refused every JSON-protocol request.** The built-in prompt
+  asked for "step-by-step thinking" in the `reasoning` field, which current
+  Claude models decline (`stop_reason: "refusal"`, category
+  `reasoning_extraction`). The field is now a brief justification. A refusal is
+  also no longer reported as a generic failure: the router tries the next model
+  and the result carries the refusal reason.
+- **Fixed: default embedding model was retired.** `nvidia/nv-embed-v1` returns
+  HTTP 410; the default is now `nvidia/nemotron-3.5-embed-1b`. Cached skill
+  vectors are tagged with their model and re-embedded when it changes, and
+  skills without a description no longer break the index with a hardcoded
+  1024-wide zero vector.
+- **Changed: constructing an agent no longer touches the network.** Without
+  skill paths it uses the bundled skills; pass `skillSource=` or call
+  `syncDefaultSkills()` to pull a remote library.
+- Live tests are driven by whatever models `config/api.local.json` provides
+  instead of hardcoded model names.
 
 ### v1.5.0
 
@@ -571,6 +913,9 @@ These papers inform the default skill design, retrieval metadata, CP-grounding o
 - **Text encoding:** non-UTF-8 `.txt` files fall back to latin-1 (never crashes,
   but CJK encodings such as Big5/GBK may render as mojibake). Use a charset
   detector if you expect those.
+- **Token estimates:** prompt sizes are estimated with `tiktoken`. Claude can
+  count the same text as considerably more tokens, so leave headroom below a
+  model's `maxInputToken` for very large files.
 - **Secrets:** `config/api.local.json`, `config/skills.json`, `.env`, and
   `history/` are gitignored. Never commit real keys.
 - **JSON contract:** models that don't return the `status`/`answer` envelope are

@@ -4,15 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "disesfgewu-agent"
-version = "1.5.1"
+version = "1.7.0"
 description = "A skills-driven, multi-provider LLM agent client (OpenAI / Anthropic / Google / Ollama)."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "disesfgewu" }]
 keywords = ["llm", "agent", "rag", "skills", "openai", "anthropic", "ollama"]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -28,6 +31,8 @@ dependencies = [
     "python-docx>=0.8.11",
     "python-pptx>=0.6.21",
     "tiktoken>=0.5.0",
+    "Pillow>=9.0.0",
+    "numpy>=1.24",
 ]
 
 [project.urls]
@@ -36,7 +41,10 @@ Repository = "https://github.com/Disesfgewu/agent-client-template"
 Issues = "https://github.com/Disesfgewu/agent-client-template/issues"
 
 [project.optional-dependencies]
-dev = ["build", "twine"]
+dev = ["build", "twine", "pytest"]
+graph = ["langgraph>=1.0"]
+pgvector = ["psycopg[binary]>=3.1"]
+all = ["langgraph>=1.0", "psycopg[binary]>=3.1"]
 demo = ["rich>=13.0.0"]
 web = ["ddgs>=9.0.0"]
 browser = ["playwright>=1.40.0"]

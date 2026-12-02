@@ -22,7 +22,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tests.live_api import live_api_available, SKIP_REASON, ROOT
+from tests.live_api import live_api_available, live_models, SKIP_REASON, ROOT
 from disesfgewuAgent.agent import AgentClient
 from disesfgewuAgent.llmRouter import llmRouter
 
@@ -276,17 +276,142 @@ class TestRouterEndToEnd(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_calls_share_one_client(self):
         import asyncio
 
-        names = list(self.router._api["models"].keys())[:2]
-        if len(names) < 2:
-            self.skipTest("need at least two models for the parallel test")
+        names = live_models(self.router)
+        if not names:
+            self.skipTest("no live model configured")
         results = await asyncio.gather(
             self.router.connect("Reply 'one'.", modelName=names[0]),
-            self.router.connect("Reply 'two'.", modelName=names[1]),
+            self.router.connect("Reply 'two'.", modelName=names[-1]),
         )
         self.assertEqual(len(results), 2)
         for r in results:
             self.assertIsInstance(r, str)
             self.assertGreater(len(r.strip()), 0)
+
+
+
+@unittest.skipUnless(live_api_available(), SKIP_REASON)
+class TestNativeToolsEndToEnd(unittest.IsolatedAsyncioTestCase):
+    """The native tool-calling loop, image input and the audit log, live."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _agent(self, **kwargs) -> AgentClient:
+        return AgentClient(SKILLS_CONFIG, SKILLS_DIR, API_CONFIG, maxIterations=10, **kwargs)
+
+    async def test_custom_tools_with_approval(self):
+        from disesfgewuAgent.tools import tool
+
+        stock = {"widget": 14, "gadget": 0}
+        orders = []
+
+        @tool(effect="reversible")
+        def check_stock(item: str) -> dict:
+            "Look up how many units of an item are in stock."
+            return {"item": item, "units": stock.get(item.lower(), 0)}
+
+        @tool
+        def place_order(item: str, quantity: int) -> dict:
+            "Place a purchase order for an item. This spends money."
+            orders.append((item.lower(), quantity))
+            return {"order_id": "PO-1001"}
+
+        asked = []
+        audit_path = os.path.join(self.tmp, "audit.jsonl")
+        async with self._agent(
+            tools=[check_stock, place_order],
+            onApprove=lambda action: asked.append(action) or True,
+            auditLog=audit_path,
+        ) as agent:
+            result = await agent.ask(
+                "Check stock for widget and gadget. For any item with zero stock, "
+                "place an order for 20 units. Then say which order id you got."
+            )
+        self.assertEqual(result["status"], "done", result.get("error"))
+        self.assertEqual(orders, [("gadget", 20)])
+        self.assertIn("PO-1001", result["answer"])
+        # only the irreversible tool went through the approval gate
+        self.assertEqual([a.get("name") for a in asked], ["place_order"])
+        self.assertGreater(result["usage"]["input_tokens"], 0)
+        self.assertGreaterEqual(result["usage"]["requests"], 2)
+
+        from disesfgewuAgent.audit import read, verify
+
+        self.assertTrue(verify(audit_path))
+        kinds = {r["kind"] for r in read(audit_path)}
+        self.assertEqual(kinds, {"task_start", "model", "tool", "task_end"})
+        with open(audit_path, encoding="utf-8") as f:
+            self.assertNotIn("sk-ant-", f.read())
+        print(f"\n[e2e native tools] {result['answer'][:120]} | usage {result['usage']}")
+
+    async def test_denied_tool_is_not_run(self):
+        from disesfgewuAgent.tools import tool
+
+        sent = []
+
+        @tool
+        def send_email(to: str, body: str) -> str:
+            "Send an email."
+            sent.append(to)
+            return "sent"
+
+        async with self._agent(tools=[send_email], onApprove=lambda action: False) as agent:
+            result = await agent.ask("Email bob@example.com the text 'hello'.")
+        self.assertEqual(sent, [])
+        self.assertEqual(result["status"], "done")
+        self.assertFalse(result["tool_calls"][0]["ok"])
+
+    async def test_native_code_execution(self):
+        async with self._agent(toolProtocol="native", enableCodeExecution=True) as agent:
+            result = await agent.ask(
+                "Use run_python to compute 12345 * 6789 and report the product."
+            )
+        self.assertEqual(result["status"], "done", result.get("error"))
+        self.assertTrue(result["commands"])
+        self.assertIn("83810205", result["answer"].replace(",", ""))
+
+    def _shapes(self, name, size=(640, 240)):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", size, "white")
+        draw = ImageDraw.Draw(img)
+        w, h = size
+        draw.rectangle([w * 0.06, h * 0.17, w * 0.31, h * 0.83], fill="green")
+        draw.ellipse([w * 0.69, h * 0.17, w * 0.94, h * 0.83], fill="purple")
+        path = os.path.join(self.tmp, name)
+        img.save(path)
+        return path
+
+    async def test_image_input_native_loop(self):
+        router = llmRouter(API_CONFIG)
+        if not router.supports("image"):
+            self.skipTest("no configured model accepts images")
+        path = self._shapes("shapes.png")
+        async with self._agent(toolProtocol="native") as agent:
+            result = await agent.ask(
+                "What two shapes are in the image, and what colour is each?", [path]
+            )
+        answer = result["answer"].lower()
+        self.assertEqual(result["status"], "done", result.get("error"))
+        for word in ("green", "purple"):
+            self.assertIn(word, answer)
+        print(f"\n[e2e image native] {result['answer'][:160]}")
+
+    async def test_large_bmp_image_json_loop(self):
+        router = llmRouter(API_CONFIG)
+        if not router.supports("image"):
+            self.skipTest("no configured model accepts images")
+        # 4000x1500 BMP: too large and the wrong format for any provider, so it
+        # has to be converted and downscaled on the way in.
+        path = self._shapes("big.bmp", size=(4000, 1500))
+        async with self._agent() as agent:
+            result = await agent.ask(
+                "What colour is the circle in the image? Reply with one word.", [path]
+            )
+        self.assertEqual(result["status"], "done", result.get("error"))
+        self.assertIn("purple", result["answer"].lower())
 
 
 if __name__ == "__main__":

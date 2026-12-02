@@ -29,3 +29,23 @@ SKIP_REASON = (
     "Live API not configured: copy config/api.example.json to "
     "config/api.local.json and set EMBEDDING_API in .env (see README)."
 )
+
+
+def live_models(router, protocol=None) -> list:
+    """Configured models worth calling in a live test.
+
+    Skips entries without a usable key and, unless TEST_LOCAL_MODELS=1, local
+    endpoints (an Ollama entry in the config does not mean Ollama is running).
+    """
+    names = []
+    for name, api in router._api["models"].items():
+        if api.get("disabled"):
+            continue
+        if protocol and api.get("protocol") != protocol:
+            continue
+        url = api.get("endpointUrl", "")
+        is_local = "localhost" in url or "127.0.0.1" in url
+        if is_local and os.getenv("TEST_LOCAL_MODELS") != "1":
+            continue
+        names.append(name)
+    return names

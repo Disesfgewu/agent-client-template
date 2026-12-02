@@ -8,17 +8,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime
 from typing import Optional, Tuple
 
 import tiktoken
 
+from disesfgewuAgent.audit import AuditLog
 from disesfgewuAgent.browser import BrowserSession
 from disesfgewuAgent.defaultSkills import bootstrap_default_skills
 from disesfgewuAgent.inputFileManager import inputFileManager
 from disesfgewuAgent.llmRouter import llmRouter
 from disesfgewuAgent.skillLoader import skillLoader
 from disesfgewuAgent.skillSync import sync_skills, SkillSyncError, DEFAULT_SKILL_LIBRARY_REPO
+from disesfgewuAgent.toolLoop import NativeToolLoopMixin
+from disesfgewuAgent.tools import ToolBox
 
 # Reasoning-heavy words (English + Chinese) that hint at a harder task. Matched
 # as case-insensitive substrings against the RAW task only.
@@ -87,7 +91,7 @@ COMPLEX_KEYWORDS = (
 )
 
 
-class AgentClient:
+class AgentClient(NativeToolLoopMixin):
     def __init__(
         self,
         skillConfigPath: Optional[str] = None,
@@ -110,6 +114,17 @@ class AgentClient:
         skillSource: Optional[str] = None,
         onEvent=None,
         onApprove=None,
+        tools: Optional[list] = None,
+        toolProtocol: str = "auto",
+        maxToolCalls: int = 50,
+        multimodal: bool = True,
+        nativePdf: str = "auto",
+        auditLog=None,
+        reasoning=None,
+        maxRetries: int = 2,
+        requestTimeout: float = 180.0,
+        mcpServers: Optional[dict] = None,
+        knowledge=None,
     ):
         # apiConfig: list of model dicts or path to a JSON file (injected, so the
         # package never reaches into its own install dir for user config).
@@ -126,23 +141,73 @@ class AgentClient:
             )
         if maxIterations < 1:
             raise ValueError("maxIterations must be >= 1")
+        if toolProtocol not in ("auto", "json", "native"):
+            raise ValueError("toolProtocol must be 'auto', 'json' or 'native'")
+        if nativePdf not in ("auto", "always", "never"):
+            raise ValueError("nativePdf must be 'auto', 'always' or 'never'")
 
-        self._skillSource = skillSource or DEFAULT_SKILL_LIBRARY_REPO
+        # Skills come from the caller's paths, else from a remote library when
+        # skillSource is given, else from the skills bundled with the package.
+        # Constructing an agent never touches the network unless asked to:
+        # call syncDefaultSkills() or pass skillSource to pull a remote library.
+        self._skillSource = skillSource
         if skillConfigPath is None and skillFolderPath is None:
-            try:
-                skillConfigPath, skillFolderPath = sync_skills(source=self._skillSource)
-            except SkillSyncError as e:
-                logging.getLogger(__name__).warning(
-                    f"Failed to sync skills from '{self._skillSource}': {e}. Falling back to bundled default skills."
-                )
-                skillConfigPath, skillFolderPath = bootstrap_default_skills()
-            except Exception as e:
-                logging.getLogger(__name__).warning(
-                    f"Unexpected error syncing skills from '{self._skillSource}': {e}. Falling back to bundled default skills."
-                )
+            if skillSource:
+                try:
+                    skillConfigPath, skillFolderPath = sync_skills(source=skillSource)
+                except Exception as e:
+                    logging.getLogger(__name__).warning(
+                        f"Failed to sync skills from '{skillSource}': {e}. "
+                        "Falling back to bundled default skills."
+                    )
+            if skillConfigPath is None:
                 skillConfigPath, skillFolderPath = bootstrap_default_skills()
 
-        self._router = llmRouter(apiConfig, routingStrategy)
+        # auditLog: a path or an AuditLog. When set, every model call and tool
+        # call is written to a hash-chained, secret-redacted JSON-lines file.
+        if isinstance(auditLog, (str, os.PathLike)):
+            auditLog = AuditLog(auditLog)
+        self._audit = auditLog
+        self._router = llmRouter(
+            apiConfig,
+            routingStrategy,
+            maxRetries=maxRetries,
+            timeout=requestTimeout,
+            auditLog=auditLog,
+        )
+
+        # tools: functions / Tool objects the model may call. toolProtocol picks
+        # how the loop talks to the model: "native" uses the provider's own
+        # tool-calling channel (required for `tools`), "json" is the original
+        # JSON-envelope protocol, "auto" = native when `tools` are given.
+        self._userTools = ToolBox(tools)
+        if toolProtocol == "json" and len(self._userTools):
+            raise ValueError("custom tools need toolProtocol='native' (or 'auto')")
+        self._toolProtocol = toolProtocol
+        self._toolBox = None
+        # mcpServers: {"name": {"command": [...]} | {"url": "..."}} - MCP
+        # servers whose tools the model may call. They are connected on the
+        # first ask(), not here, so constructing a client starts no process.
+        self._mcpClients = {}
+        self._mcpLoaded = set()
+        for mcpName, mcpConfig in (mcpServers or {}).items():
+            self.addMcpServer(mcpName, **mcpConfig)
+        # knowledge: a KnowledgeBase the model can search (adds the
+        # `search_knowledge` tool).
+        self._knowledge = knowledge
+        if knowledge is not None:
+            self._userTools.register(knowledge.asTool())
+        if toolProtocol == "json" and (self._mcpClients or knowledge is not None):
+            raise ValueError("mcpServers / knowledge need toolProtocol='native' (or 'auto')")
+        self._maxToolCalls = maxToolCalls
+        # reasoning: thinking depth for every call ("low".."max", "adaptive",
+        # "off"); None leaves each model entry's own setting.
+        self._reasoning = reasoning
+        # multimodal: send images (and scanned PDFs, audio, video) to the model
+        # as real media when a configured model accepts them, instead of the
+        # text-only metadata summary.
+        self._multimodal = multimodal
+        self._nativePdf = nativePdf
         self._skillLoader = skillLoader(skillConfigPath, skillFolderPath)
 
         self._contextWindowSize = contextWindowSize
@@ -260,6 +325,7 @@ class AgentClient:
         self._inputFiles = []
         self._inputFilesCache = ""
         self._inputFilesToken = 0
+        self._attachments = []
         self._skillCache = ""
         self._skillCacheToken = 0
         self._inputStr = ""
@@ -327,34 +393,85 @@ class AgentClient:
 
         return score >= self._complexityScoreThreshold
 
-    async def _connect(self, inputFull: str, jsonMode: bool = False) -> str:
+    async def _connect(
+        self, inputFull: str, jsonMode: bool = False, withAttachments: bool = False
+    ) -> str:
         inputToken = self._countTokens(inputFull)
+        kwargs = {}
+        if withAttachments and self._attachments:
+            kwargs["attachments"] = self._attachments
         return await self._router.connect(
             inputFull,
             inputToken=inputToken,
             isComplex=self._taskIsComplex,
             jsonMode=jsonMode,
+            **kwargs,
         )
+
+    def _useNativeTools(self) -> bool:
+        if self._toolProtocol == "native":
+            return True
+        return self._toolProtocol == "auto" and (
+            len(self._userTools) > 0 or bool(getattr(self, "_mcpClients", None))
+        )
+
+    def addMcpServer(self, name: str, **config):
+        """Connect an MCP server's tools to this agent (on the next ask()).
+
+        ``config`` is what :class:`disesfgewuAgent.mcp.MCPClient` takes:
+        ``command=[...]`` or ``url="..."``, plus ``env``, ``headers``,
+        ``reversible=[tool names that need no approval]``, ``allow=[...]``.
+        """
+        from disesfgewuAgent.mcp import MCPClient
+
+        if self._toolProtocol == "json":
+            raise ValueError("MCP servers need toolProtocol='native' (or 'auto')")
+        client = config.pop("client", None) or MCPClient(name, **config)
+        self._mcpClients[name] = client
+        self._mcpLoaded.discard(name)
+        return client
+
+    async def _connectMcp(self) -> None:
+        for name, client in self._mcpClients.items():
+            if name in self._mcpLoaded:
+                continue
+            try:
+                for entry in await client.tools():
+                    self.registerTool(entry)
+                self._mcpLoaded.add(name)
+                self._emit({"type": "mcp_connected", "server": name})
+            except Exception as e:
+                # One unreachable server should not stop the task; the model
+                # simply does not get that server's tools this time.
+                self._logger.warning(f"MCP server '{name}' unavailable: {e}")
+                self._emit({"type": "mcp_error", "server": name, "error": str(e)})
 
     def _buildPrompt(self, informations: str = "") -> str:
         sections = []
 
+        # Note on wording: "reasoning" is a short rationale for the log, not a
+        # transcript of the model's thinking. Asking for step-by-step thinking
+        # makes current Claude models refuse the request outright (stop reason
+        # "refusal", category "reasoning_extraction").
+
         instructions = (
-            "You are an autonomous task-solving agent developed by DisesFgewu (not a chat bot). Think "
-            "step by step and work toward completing the task.\n"
+            "You are an autonomous task-solving agent developed by DisesFgewu (not a chat bot). "
+            "Work toward completing the task.\n"
             "Respond with valid JSON only, one action per response:\n"
             '{"status": "continue", "answer": "progress so far", '
-            '"reasoning": "your step-by-step thinking", "next_action": "next step"}\n'
+            '"reasoning": "one or two sentences on why", "next_action": "next step"}\n'
             '{"status": "done", "answer": "final answer", "reasoning": "..."}\n'
             "For a COMPLEX task, decompose it: take several 'continue' steps, "
-            "reasoning explicitly at each step, and only use 'done' once the whole "
-            "task is finished. For a simple task, answer with 'done' directly.\n"
+            "recording progress at each step, and only use 'done' once the whole "
+            "task is finished. For a simple task, answer with 'done' directly. "
+            "Keep 'reasoning' to a brief justification of the step.\n"
             "Attached files appear in [FILES] after inputFileManager extraction: "
             "txt/md and source-like files are read as text; pdf/xlsx/docx/pptx "
-            "are converted to text with page/sheet/table/slide markers; jpg/png "
-            "provide image metadata only, not OCR; zip/tar/tar.gz archives are "
+            "are converted to text with page/sheet/table/slide markers; images "
+            "appear as metadata, and those marked native_input are also attached to "
+            "this message as real media you can look at directly; zip/tar/tar.gz archives are "
             "safely listed and supported inner text/document members are extracted "
-            "within size/member limits. Do not infer content that was not extracted."
+            "within size/member limits. Do not infer content that was neither extracted nor attached."
         )
         if self._enableCodeExecution or self._enableShell:
             langs = []
@@ -582,8 +699,16 @@ class AgentClient:
         await self._skillLoader.loadAsync()
 
         if inputFiles:
+            notes = {}
+            if self._multimodal:
+                self._attachments, notes = await asyncio.to_thread(
+                    inputFileManager.collectAttachments,
+                    inputFiles,
+                    self._router.supports,
+                    self._nativePdf,
+                )
             self._inputFilesCache, self._inputFilesToken = (
-                await inputFileManager.decompose(inputFiles, self._countTokens)
+                await inputFileManager.decompose(inputFiles, self._countTokens, notes)
             )
 
         await self._getSkills()
@@ -681,6 +806,8 @@ class AgentClient:
             prompt_tokens = self._countTokens(prompt)
 
         if prompt_tokens <= available:
+            if self._attachments:
+                return await self._connect(prompt, jsonMode=True, withAttachments=True)
             return await self._connect(prompt, jsonMode=True)
 
         self._logger.info(
@@ -738,6 +865,7 @@ class AgentClient:
             "steps": [],  # ordered [{iteration, type, ...}]
             "error": "",
             "iterations": 0,
+            "usage": {},  # tokens spent on this task (filled in by ask())
         }
         if self._enableCodeExecution or self._enableShell:
             result["commands"] = []  # [{language, code, stdout, stderr, exit_code}]
@@ -1294,16 +1422,66 @@ class AgentClient:
         self._resetState()
         if userPrompt is None:
             userPrompt = inputStr or ""
+        before = self._routerUsage()
+        if self._audit is not None:
+            self._audit.bind(session=uuid.uuid4().hex[:12])
+            self._audit.record(
+                {
+                    "kind": "task_start",
+                    "mode": self._mode,
+                    "task": userPrompt,
+                    "files": [os.path.basename(str(f)) for f in (inputFiles or [])],
+                }
+            )
         try:
             await self._getInputs(userPrompt, inputFiles, systemPrompt, userPrompt)
-            return await self._actionLoop()
+            if self._mcpClients:
+                await self._connectMcp()
+            if self._useNativeTools():
+                result = await self._toolLoop()
+            else:
+                result = await self._actionLoop()
         except Exception as e:
             self._logger.error(f"Agent execution error: {e}", exc_info=True)
             result = self._emptyResult()
             result["status"] = "error"
             result["error"] = str(e)
             await self._backupHistory()
-            return result
+        result["usage"] = self._usageSince(before)
+        if self._audit is not None:
+            self._audit.record(
+                {
+                    "kind": "task_end",
+                    "status": result.get("status"),
+                    "iterations": result.get("iterations"),
+                    "error": result.get("error") or None,
+                    "usage": result["usage"],
+                }
+            )
+        return result
+
+    def _routerUsage(self) -> dict:
+        try:
+            return self._router.usage.to_dict()
+        except Exception:
+            return {}
+
+    def _usageSince(self, before: dict) -> dict:
+        after = self._routerUsage()
+        if not after:
+            return {}
+        usage = {
+            key: after[key] - before.get(key, 0)
+            for key in after
+            if key != "known"
+        }
+        usage["known"] = bool(after.get("known"))
+        return usage
+
+    @property
+    def usage(self) -> dict:
+        """Tokens spent by this client so far, in total and per model."""
+        return {"total": self._routerUsage(), "by_model": self._router.usageByModel()}
 
     def _buildConversationInput(self, message: str) -> str:
         if not self._conversation:
@@ -1343,6 +1521,11 @@ class AgentClient:
             except Exception:
                 self._logger.debug("browser session close raised", exc_info=True)
             self._browserSession = None
+        for client in getattr(self, "_mcpClients", {}).values():
+            try:
+                await client.close()
+            except Exception:
+                self._logger.debug("MCP close raised", exc_info=True)
         await self._router.close()
 
     async def __aenter__(self):
